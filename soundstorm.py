@@ -6,10 +6,10 @@ from tkinter import Button, Label, StringVar, filedialog
 import pygame
 import json
 import os
-import replicate
-import requests
 import tkinter as tk
-import openai
+from pathlib import Path
+from queue import Empty, Queue
+from soundstorm_providers import ask_openai, replicate_audio, mirelo_audio
 import threading
 from midiutil import MIDIFile
 import random
@@ -17,7 +17,7 @@ from pydub import AudioSegment
 from pydub.playback import play
 from pedalboard import Pedalboard, Chorus, Reverb
 from pedalboard.io import AudioFile
-from pedalboard import Pedalboard, Compressor, Distortion, Reverb
+from pedalboard import Compressor, Distortion, Delay
 
 
 #=========================================================================================================
@@ -30,21 +30,65 @@ from pedalboard import Pedalboard, Compressor, Distortion, Reverb
 
 # a p i
 
-def save_api_keys(replicate_key, openai_key):
-    with open("api_keys.json", "w") as f:
-        json.dump({"replicate_api_key": replicate_key, "openai_api_key": openai_key}, f)
+# New credentials are session-only. Existing local key files remain readable.
+_session_keys = {}
+_key_names = {
+    "replicate_api_key": "REPLICATE_API_TOKEN",
+    "openai_api_key": "OPENAI_API_KEY",
+    "fal_api_key": "FAL_KEY",
+}
+
 
 def load_api_keys():
     try:
-        with open("api_keys.json", "r") as f:
-            return json.load(f)
-    except FileNotFoundError:
-        return None
+        with open("api_keys.json", encoding="utf-8") as f:
+            saved = json.load(f)
+        if not isinstance(saved, dict):
+            saved = {}
+    except (OSError, ValueError):
+        saved = {}
+    return {
+        name: os.getenv(env) or _session_keys.get(name) or saved.get(name) or ""
+        for name, env in _key_names.items()
+    }
+
 
 def get_api_keys():
-    replicate_key = simpledialog.askstring("Input", "Enter your Replicate API Key:")
-    openai_key = simpledialog.askstring("Input", "Enter your OpenAI API Key:")
-    return replicate_key, openai_key
+    for name, provider in (
+        ("replicate_api_key", "Replicate"),
+        ("openai_api_key", "OpenAI"),
+        ("fal_api_key", "fal"),
+    ):
+        value = simpledialog.askstring(
+            "API settings", f"{provider} key (session only; blank keeps current):", show="*"
+        )
+        if value and value.strip():
+            _session_keys[name] = value.strip()
+
+
+def run_background(widget, work, on_success, on_error):
+    """Run a paid/network request off the UI thread; update Tk only on its main thread."""
+    results = Queue()
+
+    def worker():
+        try:
+            results.put((True, work()))
+        except ValueError as exc:
+            results.put((False, str(exc)))
+        except Exception as exc:
+            # Do not print SDK request data, which may contain credentials or media URLs.
+            results.put((False, f"Request failed ({type(exc).__name__}). Check your API key, quota and network."))
+
+    def poll():
+        try:
+            ok, value = results.get_nowait()
+        except Empty:
+            widget.after(100, poll)
+            return
+        (on_success if ok else on_error)(value)
+
+    threading.Thread(target=worker, daemon=True).start()
+    widget.after(100, poll)
 
 
 #=========================================================================================================
@@ -52,63 +96,55 @@ def get_api_keys():
 
 # G P T   R A N D O M I Z E
 
-def threaded_generate_random_prompt():
-    openai.api_key = load_api_keys().get('openai_api_key', '')
-    messages = [
-        {"role": "system", "content": "You are a helpful assistant."},
-        {"role": "user", "content": "Pick between 1-3 percussive instruments, 1-3 world instruments, 1-3 other  instruments, 1-3 niche genres, a tempo, and a song key, and list them in one sentence. No non-numerical characters except for commas"}
-    ]
-    try:
-        res = openai.ChatCompletion.create(model="gpt-4", messages=messages, max_tokens=100, temperature=1)
-        generated_text = res['choices'][0]['message']['content'].strip()
-        text_input.delete("1.0", "end")
-        text_input.insert("1.0", generated_text)
-    except Exception as e:
-        print(f"Error: {e}")
-
 def generate_random_prompt():
-    threading.Thread(target=threaded_generate_random_prompt).start()
+    key = load_api_keys()["openai_api_key"]
 
-text_input = tk.Text()
+    def show_prompt(prompt):
+        text_input.delete("1.0", "end")
+        text_input.insert("1.0", prompt)
+
+    run_background(
+        text_input,
+        lambda: ask_openai(key, "Write one concise original audio-generation prompt.",
+                           "Suggest genre, instrumentation, mood, tempo and key. Avoid artist imitation."),
+        show_prompt,
+        lambda error: messagebox.showerror("Prompt generation", error),
+    )
+
+
+text_input = None  # Created only in start_gui().
 #=========================================================================================================
 #=========================================================================================================
 
 # C H A T    G P T
 
 def get_gpt_response(user_message):
-    openai.api_key = load_api_keys().get('openai_api_key', '')
-    if not openai.api_key:
-        return "Error: OpenAI API key not found."
-
-    messages = [
-        {"role": "system", "content": "You are a helpful assistant."},
-        {"role": "user", "content": user_message}
-    ]
-
-    try:
-        res = openai.ChatCompletion.create(model="gpt-4", messages=messages, max_tokens=100, temperature=1)
-        return res['choices'][0]['message']['content']
-    except Exception as e:
-        return f"Error: {e}"
+    return ask_openai(
+        load_api_keys()["openai_api_key"], user_message,
+        "You are a concise, practical sound design and music production assistant."
+    )
 
 
 def send_message():
-    user_message = user_input.get()
+    user_message = user_input.get().strip()
+    if not user_message:
+        return
     chat_display.config(state=tk.NORMAL)
-    chat_display.insert(tk.END, "You: " + user_message + '\n')
-
-    def threaded_gpt_response():
-        gpt_response = get_gpt_response(user_message)
-        chat_display.insert(tk.END, "GPT-4: " + gpt_response + '\n')
-        chat_display.config(state=tk.DISABLED)
-
-    threading.Thread(target=threaded_gpt_response).start()
+    chat_display.insert(tk.END, "You: " + user_message + "\n")
+    chat_display.config(state=tk.DISABLED)
     user_input.delete(0, tk.END)
 
+    def show_reply(reply):
+        chat_display.config(state=tk.NORMAL)
+        chat_display.insert(tk.END, "Assistant: " + reply + "\n")
+        chat_display.config(state=tk.DISABLED)
+        chat_display.see(tk.END)
 
-# Example Tkinter widget initialization
-user_input = tk.Entry()
-chat_display = tk.Text()
+    run_background(chat_display, lambda: get_gpt_response(user_message),
+                   show_reply, lambda error: show_reply("Error: " + error))
+
+
+user_input = chat_display = None  # Created only in start_gui().
 
 
 #=========================================================================================================
@@ -118,6 +154,7 @@ chat_display = tk.Text()
 
 class MusicPlayer:
     def __init__(self, window):
+        self.window = window
         Load = Button(window, text='Load', width=3, font=('Times', 12), command=self.load)
         Play = Button(window, text='Play', width=3, font=('Times', 12), command=self.play)
         Pause = Button(window, text='Pause', width=3, font=('Times', 12), command=self.pause)
@@ -131,7 +168,7 @@ class MusicPlayer:
         self.music_file = False
         self.playing_state = False
 
-        self.track_time = StringVar()
+        self.track_time = StringVar(master=window)
         self.track_time.set('00:00')
         self.time_display = Label(window, textvariable=self.track_time, width=5, font=('Times', 12))
         self.time_display.grid(row=1, column=1)
@@ -147,6 +184,8 @@ class MusicPlayer:
             self.update_time()
 
     def pause(self):
+        if not pygame.mixer.get_init():
+            return
         if not self.playing_state:
             pygame.mixer.music.pause()
             self.playing_state = True
@@ -155,7 +194,8 @@ class MusicPlayer:
             self.playing_state = False
 
     def stop(self):
-        pygame.mixer.music.stop()
+        if pygame.mixer.get_init():
+            pygame.mixer.music.stop()
 
     def update_time(self):
         if pygame.mixer.music.get_busy():
@@ -163,7 +203,7 @@ class MusicPlayer:
             mins = time // 60
             secs = time % 60
             self.track_time.set(f'{mins:02d}:{secs:02d}')
-            root.after(1000, self.update_time)
+            self.window.after(1000, self.update_time)
 
 
 #=========================================================================================================
@@ -189,8 +229,7 @@ def load_audio_general():
         audio = AudioSegment.from_file(file_path, format="wav")
 
 
-def save_audio(suffix):
-    global audio, file_path
+def save_general_audio(suffix):
     if audio and file_path:
         base_name, ext = os.path.splitext(file_path)
         new_file_path = f"{base_name}_{suffix}{ext}"
@@ -202,14 +241,14 @@ def normalize():
     if audio:
         audio = audio.normalize()
         print("Normalized")
-        save_audio('normalized')
+        save_general_audio('normalized')
 
 def stereo_to_mono():
     global audio
     if audio:
         audio = audio.set_channels(1)
         print("Converted to Mono")
-        save_audio('stereotomono')
+        save_general_audio('stereotomono')
 
 # Function to convert mono to stereo
 def mono_to_stereo():
@@ -217,7 +256,7 @@ def mono_to_stereo():
     if audio:
         audio = audio.set_channels(2)
         print("Converted to Stereo")
-        save_audio('monotostereo')
+        save_general_audio('monotostereo')
 
 # Function to reverse audio
 def reverse_audio():
@@ -225,7 +264,7 @@ def reverse_audio():
     if audio:
         audio = audio.reverse()
         print("Reversed")
-        save_audio('reversed')
+        save_general_audio('reversed')
 
 def adjust_gain(value):
     global audio
@@ -236,7 +275,7 @@ def adjust_gain(value):
         print(f"Gain adjusted to: {value}")
 def change_bit_rate(event):
     global audio
-    selected_bit_rate = bit_rate_combo.get()
+    selected_bit_rate = event.widget.get()
     if audio:
         if selected_bit_rate == '16':
             audio = audio.set_sample_width(2)
@@ -245,42 +284,41 @@ def change_bit_rate(event):
         elif selected_bit_rate == '32':
             audio = audio.set_sample_width(4)
         print(f"Bit rate changed to {selected_bit_rate} bits")
-        save_audio(f'bitrate{selected_bit_rate}')
+        save_general_audio(f'bitrate{selected_bit_rate}')
 
 def change_sample_rate(event):
     global audio
     if audio:
-        selected_sample_rate = sample_rate_combo.get()
+        selected_sample_rate = event.widget.get()
         audio = audio.set_frame_rate(int(selected_sample_rate))
         print(f"Sample rate changed to {selected_sample_rate} Hz")
-        save_audio(f'samplerate{selected_sample_rate}')
+        save_general_audio(f'samplerate{selected_sample_rate}')
 
 def adjust_fade_in(value):
     global audio
     if audio:
         audio = audio.fade_in(int(value))
         print(f"Fade-in time set to: {value} ms")
-        save_audio(f'fadein{value}')
+        save_general_audio(f'fadein{value}')
 
 def adjust_fade_out(value):
     global audio
     if audio:
         audio = audio.fade_out(int(value))
         print(f"Fade-out time set to: {value} ms")
-        save_audio(f'fadeout{value}')
+        save_general_audio(f'fadeout{value}')
 
 def adjust_level(value):
-    global audio
     if audio:
         # Implement your level adjustment logic here
         print(f"Level adjusted to: {value}")
-        save_audio(f'level{value}')
+        save_general_audio(f'level{value}')
 
 def create_audio_frame(master):
     audio_frame = tk.Frame(master, relief='groove', borderwidth=5)
     audio_frame.grid(row=0, column=1, padx=10, pady=10)
 
-    tk.Button(audio_frame, text='Load Audio', command=load_audio).grid(row=0, column=0, columnspan=2)
+    tk.Button(audio_frame, text='Load Audio', command=load_audio_general).grid(row=0, column=0, columnspan=2)
 
     # Normalize and Reverse buttons on the same row
     tk.Button(audio_frame, text='Normalize', command=normalize).grid(row=1, column=0)
@@ -327,7 +365,8 @@ def load_audio():
         return
 
     with AudioFile(filepath) as f:
-        global audio_data, samplerate, num_channels
+        global audio_data, samplerate, num_channels, processed_audio
+        processed_audio = None
         audio_data = f.read(f.frames)
         samplerate = f.samplerate
         num_channels = f.num_channels
@@ -337,7 +376,21 @@ def process_audio():
         print("No audio data loaded.")
         return
 
-    board = Pedalboard([Chorus(), Reverb(room_size=0.25)])
+    chain = []
+    if reverb_var.get():
+        chain.append(Reverb(room_size=0.5))
+    if chorus_var.get():
+        chain.append(Chorus())
+    if delay_var.get():
+        chain.append(Delay(delay_seconds=0.3, feedback=0.25, mix=0.3))
+    if flanger_var.get():
+        chain.append(Chorus(centre_delay_ms=2.0, feedback=0.3))
+    if distortion_var.get():
+        chain.append(Distortion(drive_db=20))
+    if not chain:
+        messagebox.showinfo("Effects", "Select at least one effect.")
+        return
+    board = Pedalboard(chain)
     global processed_audio
     processed_audio = board(audio_data, samplerate, reset=False)
 
@@ -357,7 +410,6 @@ def save_audio():
 
 # Functions related to PyDub effects
 def apply_effects():
-    global audio_data
     audio = AudioSegment._spawn(audio_data, num_channels=num_channels, sample_width=2, frame_rate=samplerate)
     if reverb_var.get():
         audio = apply_reverb(audio)
@@ -395,50 +447,77 @@ def apply_distortion(audio):
 
 # T E X T   T O   A U D I O
 
-def download_file(url, filename):
-    r = requests.get(url, allow_redirects=True)
-    open(filename, 'wb').write(r.content)
-
-def threaded_generate_music(input_audio_file=None, duration=8, continuation=False):
-    global model_dropdown  # Declare it as global
-    selected_model = model_dropdown.get()  # Get the selected model from the dropdown
-
-    input_text = text_input.get("1.0", "end-1c")
-    api_keys = load_api_keys()
-    if api_keys:
-        os.environ["REPLICATE_API_TOKEN"] = api_keys.get('replicate_api_key', '')
-
-    # Create input dictionary
-    model_input = {
-        "prompt": input_text,
-        "duration": 20
-    }
-
-    # Run the selected model
-    if selected_model == 'meta/musicgen':
-        model_id = "meta/musicgen:7a76a8258b23fae65c5a22debb8841d1d7e816b75c2f24218cd2bd8573787906"
+def generate_music():
+    model = model_dropdown.get()
+    prompt = text_input.get("1.0", "end-1c")
+    keys = load_api_keys()
+    if model != "allenhung1025/looptest" and not prompt.strip():
+        messagebox.showerror("AI Audio", "Enter an audio prompt.")
+        return
+    duration = 20
+    if model == "Mirelo SFX 2.1 (fal)":
+        duration = simpledialog.askinteger("Mirelo duration", "Seconds (1–60):",
+                                           initialvalue=10, minvalue=1, maxvalue=60)
+        if duration is None:
+            return
+        if not messagebox.askyesno("Generate stereo SFX",
+                                  f"Generate one sample (estimated ${duration * 0.02:.2f})?"):
+            return
+        work = lambda: mirelo_audio(keys["fal_api_key"], prompt, duration)
     else:
-        model_id = "allenhung1025/looptest:0de4a5f14b9120ce02c590eb9cf6c94841569fafbc4be7ab37436ce738bcf49f"
+        if not messagebox.askyesno("Generate AI audio",
+                                  "This sends a paid generation request to Replicate. Continue?"):
+            return
+        work = lambda: replicate_audio(keys["replicate_api_key"], model, prompt, duration)
 
-    output = replicate.run(model_id, input=model_input)
+    start_audio_job(work)
 
-    download_url = output  # Assuming output is a string that is a URL
 
-    # Get current timestamp and format it
-    timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+def generate_video_foley():
+    video_path = filedialog.askopenfilename(
+        title="Choose your video", filetypes=[("Video", "*.mp4 *.mov *.webm"), ("All", "*.*")]
+    )
+    if not video_path:
+        return
+    duration = simpledialog.askinteger("Mirelo duration", "Seconds of audio (1–60):",
+                                       initialvalue=10, minvalue=1, maxvalue=60)
+    if duration is None:
+        return
+    prompt = text_input.get("1.0", "end-1c")
+    if not messagebox.askyesno(
+        "Generate video Foley",
+        f"Upload this video to fal and generate a separate stereo SFX track? "
+        f"Estimated cost up to ${duration * 0.02:.2f}.",
+    ):
+        return
+    key = load_api_keys()["fal_api_key"]
+    start_audio_job(lambda: mirelo_audio(key, prompt, duration, video_path=video_path))
 
-    # Create a filename using the text input and timestamp
-    sanitized_input_text = "".join(e for e in input_text if e.isalnum())
-    filename = f"{sanitized_input_text[:30]}_{timestamp}.wav"
 
-    print(f"Downloading from {download_url}...")
-    download_file(download_url, filename)
-    print(f"Download complete: saved as {filename}")
+def start_audio_job(work):
+    destination = Path("soundstorm_output") / (
+        datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".wav"
+    )
+    generation_button.config(state=tk.DISABLED)
+    foley_button.config(state=tk.DISABLED)
 
-# Function to generate music using the replicate API
-def generate_music(input_audio_file=None, duration=8, continuation=False):
-    generate_thread = threading.Thread(target=threaded_generate_music, args=(input_audio_file, duration, continuation))
-    generate_thread.start()
+    def export():
+        destination.parent.mkdir(exist_ok=True)
+        work().export(destination, format="wav")
+        return destination.resolve()
+
+    def finished(path):
+        generation_button.config(state=tk.NORMAL)
+        foley_button.config(state=tk.NORMAL)
+        messagebox.showinfo("Audio ready", f"Saved WAV to:\n{path}")
+
+    def failed(error):
+        generation_button.config(state=tk.NORMAL)
+        foley_button.config(state=tk.NORMAL)
+        messagebox.showerror("Generation failed", error)
+
+    run_background(text_input, export, finished, failed)
+
 
 OUTPUT_DIR = "random_sounds"
 
@@ -930,8 +1009,14 @@ song_names_list = [
 #=========================================================================================================
 
 
-def start_gui():
-    global model_dropdown  # Declare it as global
+# Widget references are initialized by the GUI, not on import.
+model_dropdown = generation_button = foley_button = None
+reverb_var = chorus_var = delay_var = flanger_var = distortion_var = None
+
+
+def start_gui(*, run_mainloop=True):
+    global model_dropdown, generation_button, foley_button
+    global reverb_var, chorus_var, delay_var, flanger_var, distortion_var
     root = tk.Tk()
     root.title("Soundstorm")
 
@@ -948,8 +1033,8 @@ def start_gui():
     text_input.pack(pady=5)
 
     # Create and pack the model dropdown
-    model_choices = ['meta/musicgen', 'allenhung1025/looptest']
-    model_dropdown = ttk.Combobox(frame, values=model_choices)
+    model_choices = ['meta/musicgen', 'allenhung1025/looptest', 'Mirelo SFX 2.1 (fal)']
+    model_dropdown = ttk.Combobox(frame, values=model_choices, state='readonly')
     model_dropdown.set(model_choices[0])  # Default choice
     model_dropdown.pack(pady=5)
 
@@ -957,8 +1042,11 @@ def start_gui():
     gpt_button = tk.Button(frame, text="Random GPT Prompt", command=generate_random_prompt)
     gpt_button.pack(pady=5)
 
-    generate_button = ttk.Button(frame, text="Generate AI Audio", command=generate_music)
-    generate_button.pack(pady=5)
+    generation_button = ttk.Button(frame, text="Generate AI Audio", command=generate_music)
+    generation_button.pack(pady=5)
+    foley_button = ttk.Button(frame, text="Video to Foley (Mirelo)", command=generate_video_foley)
+    foley_button.pack(pady=5)
+    ttk.Button(frame, text="API Settings", command=get_api_keys).pack(pady=5)
 
     frame.grid(row=0, column=0, padx=5, pady=5)
 
@@ -1163,7 +1251,7 @@ def start_gui():
 # C H A T   G U I
 
 
-    chat_frame = tk.LabelFrame(root, text="ChatGPT")
+    chat_frame = tk.LabelFrame(root, text="AI Production Assistant")
     chat_frame.grid(row=1, column=3, padx=5, pady=5)
 
         # Text widget for chat display
@@ -1182,7 +1270,9 @@ def start_gui():
 
 
 
-    root.mainloop()
+    if run_mainloop:
+        root.mainloop()
+    return root
 
 
 

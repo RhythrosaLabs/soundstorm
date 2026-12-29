@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+api_keys.json
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+random_sounds/
+random_midi_*/
+soundstorm_output/
+node_modules/
+dist/
