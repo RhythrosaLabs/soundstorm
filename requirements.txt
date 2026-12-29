@@ -1,4 +1,4 @@
-audioop-lts>=0.2.1; python_version >= "3.13"
+audioop-lts>=0.3.1; python_version >= "3.13"
 pydub==0.25.1
 pedalboard>=0.9.26,<1
 replicate>=1.0.7,<2
