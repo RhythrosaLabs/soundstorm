@@ -9,7 +9,7 @@ import os
 import tkinter as tk
 from pathlib import Path
 from queue import Empty, Queue
-from soundstorm_providers import ask_openai, replicate_audio, mirelo_audio
+from soundstorm_providers import ProviderError, ask_openai, replicate_audio, mirelo_audio
 import threading
 from midiutil import MIDIFile
 import random
@@ -47,8 +47,12 @@ def load_api_keys():
             saved = {}
     except (OSError, ValueError):
         saved = {}
+    def first_valid(*values):
+        return next((value.strip() for value in values
+                     if isinstance(value, str) and value.strip()), "")
+
     return {
-        name: os.getenv(env) or _session_keys.get(name) or saved.get(name) or ""
+        name: first_valid(os.getenv(env), _session_keys.get(name), saved.get(name))
         for name, env in _key_names.items()
     }
 
@@ -73,7 +77,7 @@ def run_background(widget, work, on_success, on_error):
     def worker():
         try:
             results.put((True, work()))
-        except ValueError as exc:
+        except ProviderError as exc:
             results.put((False, str(exc)))
         except Exception as exc:
             # Do not print SDK request data, which may contain credentials or media URLs.
@@ -526,15 +530,26 @@ OUTPUT_DIR = "random_sounds"
 
 # A L G O R I T H M I C    E F F E C T S
 def add_delay(segment):
-    delayed = segment
-    for _ in range(random.randint(1, 3)):
-        delayed = delayed.overlay(segment, gain_during_overlay=random.randint(-15, -1))
-    return delayed._spawn(b"\0" * int(44.1 * random.randint(50, 700)))
+    # Extend and overlay the original audio; replacing its PCM bytes with zeros
+    # made the effect silently erase the sound and could corrupt frame alignment.
+    repeats = random.randint(1, 3)
+    gains = [random.randint(-15, -1) for _ in range(repeats)]
+    delay_ms = random.randint(50, 700)
+    tail = AudioSegment.silent(duration=delay_ms * repeats, frame_rate=segment.frame_rate)
+    tail = tail.set_channels(segment.channels).set_sample_width(segment.sample_width)
+    delayed = segment + tail
+    for index, gain in enumerate(gains, 1):
+        delayed = delayed.overlay(segment + gain, position=delay_ms * index)
+    return delayed
+
 
 def apply_stutter(segment):
-    s_point, d_ms = random.randint(0, len(segment) - 150), random.randint(10, 200)
+    if not len(segment):
+        return segment
+    s_point = random.randint(0, max(0, len(segment) - 150))
+    d_ms = random.randint(10, 200)
     stutter_piece = segment[s_point:s_point + d_ms]
-    return sum([stutter_piece] * random.randint(1, 15))
+    return sum([stutter_piece] * random.randint(1, 15)) if len(stutter_piece) else segment
 
 def apply_arpeggio(frequency, generator):
     step, steps = random.choice([50, 75, 100, 125]), random.randint(3, 8)
@@ -751,20 +766,33 @@ class DrumLoopGenerator:
 
 # S O U N D   P A C K    S A V E
 
-def main(num_sounds, prefix, randomness_factor=0.5, max_duration=6000):  # <-- Add max_duration parameter here
+def safe_output_stem(value):
+    """Accept a filename component, not a path or a Windows device name."""
+    if not isinstance(value, str):
+        raise ValueError("Enter a valid file name.")
+    name = value.strip()
+    reserved = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+                *(f"LPT{i}" for i in range(1, 10))}
+    if (not 1 <= len(name) <= 100 or name in {".", ".."} or name.endswith(".")
+            or any(ch in '<>:"/\\|?*' or ord(ch) < 32 for ch in name)
+            or name.split(".", 1)[0].upper() in reserved):
+        raise ValueError("Enter a file name of 1–100 characters without path separators or reserved characters.")
+    return name
 
-    # Generate a timestamp
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
-    # Create a new directory inside OUTPUT_DIR with "sound pack [timestamp]" as the name
-    new_output_dir = os.path.join(OUTPUT_DIR, f"sound pack {timestamp}")
-
-    if not os.path.exists(new_output_dir):
-        os.makedirs(new_output_dir)
+def main(num_sounds, prefix, randomness_factor=0.5, max_duration=6000):
+    prefix = safe_output_stem(prefix)
+    if not isinstance(num_sounds, int) or not 1 <= num_sounds <= 500:
+        raise ValueError("Choose between 1 and 500 sounds per pack.")
+    if not 400 <= max_duration <= 6000:
+        raise ValueError("Choose a maximum duration between 400 and 6000 ms.")
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    new_output_dir = Path(OUTPUT_DIR) / f"sound pack {timestamp}"
+    new_output_dir.mkdir(parents=True, exist_ok=False)
 
     for i in range(num_sounds):
-        output_file = os.path.join(new_output_dir, f"{prefix}_{i}.wav")
-        generate_random_sound(output_file, randomness_factor, max_duration)  # <-- pass max_duration here
+        output_file = new_output_dir / f"{prefix}_{i}.wav"
+        generate_random_sound(output_file, randomness_factor, max_duration)
         print(f"Generated {output_file}")
 
 #=========================================================================================================
@@ -801,13 +829,13 @@ class SongGeneratorGUI:
 
     def generate_song(self):
         try:
-            timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-            new_folder = f"random_midi_{timestamp}"
-            os.makedirs(new_folder, exist_ok=True)
-
             song_name = self.song_name_entry.get().strip()
             if not song_name:
                 return
+            filename = safe_output_stem(song_name.replace(" ", "_").lower()) + ".mid"
+            timestamp = datetime.now().strftime("%Y%m%d%H%M%S%f")
+            new_folder = f"random_midi_{timestamp}"
+            os.makedirs(new_folder, exist_ok=False)
 
             key = self.key_var.get()
             scale = scales.get(key, [])
@@ -825,12 +853,11 @@ class SongGeneratorGUI:
                     midi.addNote(track=0, channel=0, pitch=note, time=time, duration=1, volume=100)
                 time += 0.5  # Advance time for the next chord
 
-            filename = f"{song_name.replace(' ', '_').lower()}.mid"
             filepath = os.path.join(new_folder, filename)
             with open(filepath, "wb") as output_file:
                 midi.writeFile(output_file)
         except Exception as e:
-            print(f"Error: {e}")
+            messagebox.showerror("MIDI generation", str(e))
 
     def randomize_text(self):
         randomized_name = random.choice(song_names_list)
@@ -1101,7 +1128,7 @@ def start_gui(*, run_mainloop=True):
             prefix = prefix_entry.get()
             randomness_factor = randomness_slider.get()
             max_duration = length_slider.get()
-            main(num_sounds, prefix, randomness_factor)  # Updated main call
+            main(num_sounds, prefix, randomness_factor, max_duration)
             messagebox.showinfo("Success", "Sounds generated successfully!")
         except Exception as e:
             messagebox.showerror("Error", str(e))

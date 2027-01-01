@@ -60,7 +60,9 @@ The default assistant is `gpt-6-luna`; set `SOUNDSTORM_OPENAI_MODEL` to change i
 New keys entered in the app are session-only. Legacy `api_keys.json` files are
 still read if present; keep them private and never commit them. Shell
 environment variables take precedence. The app does not automatically load
-a .env file.
+a .env file. Downloaded provider audio uses a separate unauthenticated HTTPS
+client, with bounded redirects and a 64 MiB byte limit rather than sending
+provider credentials to media hosts.
 
 ### Cloud generation and costs
 
@@ -72,6 +74,8 @@ a .env file.
   `soundstorm_output/`. Published stereo pricing is $0.02 per generated
   second, per sample (subject to provider changes). The confirmation dialog
   estimates cost before requesting generation.
+- Sound packs accept 1–500 files per batch and honor the selected 400–6000 ms
+  maximum length. Filenames must be name components rather than paths.
 - Cloud generations are billed by your provider. Video Foley uploads your
   selected media to fal; use media you have authorization to upload.
 - Replicate MusicGen and LoopTest use their respective model licenses. Check
